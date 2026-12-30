@@ -3,8 +3,7 @@
 Hệ thống phát hiện và ngăn chặn hành vi mã hóa tống tiền (ransomware) theo thời gian thực trên Linux, dùng **eBPF (libbpf + CO-RE)**, tách **Data Plane (C)** và **Control Plane (Python, FastAPI, React)**.
 
 Đối tượng: máy chủ Linux của bệnh viện, trường học, cơ quan địa phương và SME. Phát hiện theo hành vi, không phụ thuộc chữ ký, không dùng LLM hay API AI trả phí. Việc chặn diễn ra cục bộ, không cần mạng.
-
-> **Trạng thái:** đang phát triển, chưa có mã chạy được. Các chỉ số trong tài liệu là **mục tiêu**, chưa phải kết quả đo.
+=======
 
 ## 1. Kiến trúc
 

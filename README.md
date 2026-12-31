@@ -3,13 +3,12 @@
 Hệ thống phát hiện và ngăn chặn hành vi mã hóa tống tiền (ransomware) theo thời gian thực trên Linux, dùng **eBPF (libbpf + CO-RE)**, tách **Data Plane (C)** và **Control Plane (Python, FastAPI, React)**.
 
 Đối tượng: máy chủ Linux của bệnh viện, trường học, cơ quan địa phương và SME. Phát hiện theo hành vi, không phụ thuộc chữ ký, không dùng LLM hay API AI trả phí. Việc chặn diễn ra cục bộ, không cần mạng.
-=======
 
 ## 1. Kiến trúc
 
 ```text
 [ Linux Kernel ]
-  kprobe: security_file_open, vfs_write, vfs_rename, vfs_unlink, do_truncate
+  BPF LSM: file_open, file_permission, inode_rename, inode_unlink, truncate
      │  lọc theo thư mục bảo vệ
      │  chạm canary ──► bpf_send_signal(SIGSTOP)
      ▼  BPF ring buffer (metadata + tối đa 1 KB mẫu ghi)

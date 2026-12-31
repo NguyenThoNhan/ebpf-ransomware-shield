@@ -16,7 +16,7 @@ Tài liệu này là **nguồn sự thật duy nhất** cho mọi giao tiếp gi
 
 **PID namespace (bắt buộc):** các máy OrbStack dùng chung một nhân, nên `bpf_get_current_pid_tgid()` có thể trả PID khác với PID trong `ebpf-lab`.
 
-- Agent `stat("/proc/self/ns/pid")` rồi ghi `ns_dev`, `ns_ino` vào map `config`.
+- Agent `stat("/proc/self/ns/pid")` rồi ghi `ns_dev`, `ns_ino` vào map `shield_cfg`.
 - BPF luôn lấy `pid`/`tid` bằng `bpf_get_ns_current_pid_tgid()`. Lỗi trả về nghĩa là tiến trình ở namespace khác: **bỏ qua**.
 - `self_pids`, `frozen_pids`, alert và command đều dùng PID này.
 - `ppid`, `pgid`, `uid`, `proc_start_ticks`, `exe_path` do agent đọc từ `/proc/<pid>/` sau khi nhận sự kiện.
@@ -128,7 +128,7 @@ _Static_assert(sizeof(struct file_key) == 16, "file_key layout changed");
 | `self_pids` | HASH | `__u32 tgid` → `__u8` | Agent và forwarder, không bao giờ chặn |
 | `frozen_pids` | HASH | `__u32 tgid` → `__u64 proc_start_ns` | Gửi lại SIGSTOP nếu bị đánh thức trái phép |
 | `drop_counter` | PERCPU_ARRAY | `0` → `__u64` | Đếm sự kiện rớt |
-| `config` | ARRAY | `0` → `struct shield_config` | PID namespace và chế độ chặn |
+| `shield_cfg` | ARRAY | `0` → `struct shield_config` | PID namespace và chế độ chặn |
 
 ### 1C. Luật trong nhân (theo đúng thứ tự)
 
@@ -141,17 +141,23 @@ _Static_assert(sizeof(struct file_key) == 16, "file_key layout changed");
 
 **Giới hạn của `SIGSTOP`:** tín hiệu có hiệu lực khi tiến trình rời nhân, nên thao tác đang chạy (ghi, xóa, đổi tên canary) **vẫn hoàn tất**. Canary có thể bị hỏng hoặc mất; agent phải tạo lại và cập nhật `canary_files`.
 
-### 1D. Điểm hook (MVP)
+### 1D. Điểm hook (MVP): BPF LSM
 
-| Sự kiện | Hook (kprobe) |
-|---|---|
-| `EVT_OPEN` | `security_file_open` |
-| `EVT_WRITE` | `vfs_write` |
-| `EVT_RENAME` | `vfs_rename` |
-| `EVT_UNLINK` | `vfs_unlink` |
-| `EVT_TRUNCATE` | `do_truncate` (kiểm tra có trong `/proc/kallsyms`) |
+Kết quả đo trên nhân `7.3.7-orbstack` (aarch64): kprobe/fentry vào `vfs_write` và `ksys_write` **không được gọi** khi `write()` (nhiều khả năng do inline); `security_file_permission` và `lsm/file_permission` được gọi, `dev`/`inode` khớp `stat`.
 
-Đường ghi **chưa phủ**: `writev`/`pwritev`, `io_uring`, `mmap`, `splice`, `copy_file_range`. Xem Threat Model trong README.
+| Sự kiện | Hook | Đối tượng so với canary |
+|---|---|---|
+| `EVT_WRITE` | `lsm/file_permission` (mask có `MAY_WRITE`) | inode của file |
+| `EVT_OPEN` | `lsm/file_open` (mở để ghi) | inode của file |
+| `EVT_RENAME` | `lsm/inode_rename` | cả nguồn **và đích bị ghi đè** |
+| `EVT_UNLINK` | `lsm/inode_unlink` | inode bị xóa |
+| `EVT_TRUNCATE` | `lsm/path_truncate`, `lsm/file_truncate` | inode bị cắt |
+
+Sprint 1 nhánh 1 chỉ hiện thực `file_permission`; các hook còn lại ở SP1-06 và phải được đo lại khi thêm.
+
+LSM không cung cấp buffer ghi: ở Sprint 1, `write_len = 0` và `sample_len = 0`. Sprint 2 dự kiến lấy con trỏ buffer tại `tracepoint/syscalls/sys_enter_write` rồi đọc mẫu trong `file_permission` (cần thử nghiệm trước). `mmap` vẫn chưa được phủ.
+
+Hook trả về 0 (không từ chối thao tác); việc chặn dùng `SIGSTOP`.
 
 ### 1E. Dựng đường dẫn (user-space)
 
@@ -170,7 +176,7 @@ Khi khởi động, Agent C quét các thư mục được bảo vệ và lập:
 
 | Sprint | Phần hợp đồng được hiện thực |
 |---|---|
-| 1 | 1A, map `events`, `canary_files`, `self_pids`, `frozen_pids`, `drop_counter`, `config`; hook 1D; `alert` rút gọn in ra stdout |
+| 1 | 1A, map `events`, `canary_files`, `self_pids`, `frozen_pids`, `drop_counter`, `shield_cfg`; hook 1D; `alert` rút gọn in ra stdout |
 | 2 | `protected_dirs`, `dir_index`, `baseline`, luật phát hiện, đóng băng con cháu |
 | 3 | Hợp đồng 2, 3, 4 (socket, forwarder, backend), `trusted_exes`, whitelist |
 | 4 | WebSocket và giao diện |

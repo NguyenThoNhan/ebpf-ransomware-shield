@@ -3,8 +3,10 @@ BPFTOOL := $(firstword $(wildcard /usr/lib/linux-tools/*/bpftool /usr/lib/linux-
 ARCH    := $(shell uname -m | sed 's/aarch64/arm64/;s/x86_64/x86/')
 BUILD   := build
 BPF_CFLAGS := -g -O2 -Wall -Wno-missing-declarations -target bpf -D__TARGET_ARCH_$(ARCH) -I$(BUILD) -Ibpf
+CFLAGS := -g -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -I$(BUILD) -Ibpf -Isrc
+SRCS   := src/main.c src/canary.c src/alert.c
 
-all: $(BUILD)/shield.bpf.o
+all: $(BUILD)/shield-agent
 
 $(BUILD):
 	mkdir -p $@
@@ -28,3 +30,9 @@ clean:
 
 .DELETE_ON_ERROR:
 .PHONY: all verify clean
+
+$(BUILD)/shield.skel.h: $(BUILD)/shield.bpf.o
+	$(BPFTOOL) gen skeleton $< name shield > $@
+
+$(BUILD)/shield-agent: $(SRCS) src/canary.h src/alert.h bpf/common.h $(BUILD)/shield.skel.h
+	$(CC) $(CFLAGS) $(SRCS) -o $@ -lbpf -lelf -lz

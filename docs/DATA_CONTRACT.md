@@ -1,4 +1,4 @@
-# DATA CONTRACT v2 — eBPF Ransomware Shield
+# DATA CONTRACT — eBPF Ransomware Shield
 
 Tài liệu này là **nguồn sự thật duy nhất** cho mọi giao tiếp giữa các tầng. Muốn đổi trường, sửa file này trước rồi mới sửa code.
 
@@ -10,9 +10,17 @@ Tài liệu này là **nguồn sự thật duy nhất** cho mọi giao tiếp gi
 | Thời gian ra ngoài | ISO 8601 UTC, ví dụ `2026-12-30T02:26:00.123Z` |
 | Định danh tệp | cặp `(dev, inode)`; chỉ riêng inode là không đủ |
 | Định danh tiến trình | cặp `(pid, proc_start_ticks)` để chống PID tái sử dụng |
-| `pid` | TGID (Process ID ở user-space) |
+| `pid`, `tid`, `ppid`, `pgid` | theo **PID namespace của agent** (số nhìn thấy trong `ebpf-lab`); xem mục PID bên dưới |
 | `event_id`, `msg_id`, `command_id` | UUID v4 |
 | Phiên bản giao thức | `"schema_version": 2` trong mọi bản tin |
+
+**PID namespace (bắt buộc):** các máy OrbStack dùng chung một nhân, nên `bpf_get_current_pid_tgid()` có thể trả PID khác với PID trong `ebpf-lab`.
+
+- Agent `stat("/proc/self/ns/pid")` rồi ghi `ns_dev`, `ns_ino` vào map `config`.
+- BPF luôn lấy `pid`/`tid` bằng `bpf_get_ns_current_pid_tgid()`. Lỗi trả về nghĩa là tiến trình ở namespace khác: **bỏ qua**.
+- `self_pids`, `frozen_pids`, alert và command đều dùng PID này.
+- `ppid`, `pgid`, `uid`, `proc_start_ticks`, `exe_path` do agent đọc từ `/proc/<pid>/` sau khi nhận sự kiện.
+- Tiến trình trong namespace con (container Docker chạy trong máy ảo) **không được giám sát** trong MVP.
 
 **Mã hóa `dev`:** nhân dùng `(major << 20) | minor`, khác với `st_dev` của `stat()`. User-space phải tự đổi trước khi ghi vào BPF map:
 
@@ -64,6 +72,13 @@ enum event_flag {
     FLAG_SAMPLE_FAIL = 1 << 3,  /* không đọc được buffer user */
 };
 
+struct shield_config {
+    __u64 ns_dev;    /* stat("/proc/self/ns/pid").st_dev */
+    __u64 ns_ino;    /* ... .st_ino */
+    __u8  enforce;   /* 0 = dry-run, 1 = chặn */
+    __u8  _pad[7];
+};
+
 struct file_key {
     __u64 inode;
     __u32 dev;
@@ -82,21 +97,19 @@ struct fs_event_t {
     __u32 exe_dev;
     __u32 pid;
     __u32 tid;
-    __u32 ppid;
-    __u32 pgid;
-    __u32 uid;
     __u32 write_len;
     __u32 flags;              /* enum event_flag */
     __u16 sample_len;         /* 0..SAMPLE_BUF_LEN */
     __u8  event_type;
     __u8  kernel_action;
+    __u32 _pad;
     char  comm[MAX_COMM_LEN];
     char  filename[MAX_FILENAME_LEN];
     char  new_filename[MAX_FILENAME_LEN];
     __u8  sample[SAMPLE_BUF_LEN];
 };
 
-_Static_assert(sizeof(struct fs_event_t) == 1648, "fs_event_t layout changed");
+_Static_assert(sizeof(struct fs_event_t) == 1640, "fs_event_t layout changed");
 _Static_assert(sizeof(struct file_key) == 16, "file_key layout changed");
 
 #endif
@@ -115,16 +128,18 @@ _Static_assert(sizeof(struct file_key) == 16, "file_key layout changed");
 | `self_pids` | HASH | `__u32 tgid` → `__u8` | Agent và forwarder, không bao giờ chặn |
 | `frozen_pids` | HASH | `__u32 tgid` → `__u64 proc_start_ns` | Gửi lại SIGSTOP nếu bị đánh thức trái phép |
 | `drop_counter` | PERCPU_ARRAY | `0` → `__u64` | Đếm sự kiện rớt |
-| `config` | ARRAY | `0` → `{ __u8 enforce; }` | `0` = chỉ cảnh báo (dry-run), `1` = chặn |
+| `config` | ARRAY | `0` → `struct shield_config` | PID namespace và chế độ chặn |
 
 ### 1C. Luật trong nhân (theo đúng thứ tự)
 
-1. Bỏ qua nếu tgid thuộc `self_pids`.
+1. Lấy PID theo namespace của agent; lỗi thì bỏ. Bỏ qua nếu tgid thuộc `self_pids` hoặc bằng 1.
 2. Chỉ xét tệp thường (`S_ISREG`); bỏ pipe, socket, thiết bị.
 3. Đi ngược `d_parent` tối đa `MAX_DIR_DEPTH`; không gặp `protected_dirs` thì bỏ. Với rename, xét cả thư mục nguồn và đích.
 4. Nếu tiến trình nằm trong `frozen_pids` và `enforce = 1`: gửi lại `SIGSTOP`.
 5. Nếu chạm canary bằng ghi/đổi tên/xóa/truncate, hoặc mở để ghi, và exe **không** thuộc `trusted_exes`, và `enforce = 1`: `bpf_send_signal(SIGSTOP)`.
 6. Đẩy sự kiện vào ring buffer. Reserve thất bại thì tăng `drop_counter` (việc chặn canary ở bước 5 vẫn đã xảy ra).
+
+**Giới hạn của `SIGSTOP`:** tín hiệu có hiệu lực khi tiến trình rời nhân, nên thao tác đang chạy (ghi, xóa, đổi tên canary) **vẫn hoàn tất**. Canary có thể bị hỏng hoặc mất; agent phải tạo lại và cập nhật `canary_files`.
 
 ### 1D. Điểm hook (MVP)
 
@@ -140,12 +155,28 @@ _Static_assert(sizeof(struct file_key) == 16, "file_key layout changed");
 
 ### 1E. Dựng đường dẫn (user-space)
 
+Riêng Sprint 1 chỉ cần bảng `file_key → đường dẫn canary`; `dir_index` và `baseline` làm ở Sprint 2.
+
 Khi khởi động, Agent C quét các thư mục được bảo vệ và lập:
 
 - `dir_index`: `(dev, inode thư mục)` → đường dẫn
 - `baseline`: `(dev, inode tệp)` → `{ entropy, magic_type, size }`, tính trên tối đa 1024 byte đầu
 
 Đường dẫn sự kiện = `dir_index[parent] + "/" + filename`. Nếu thư mục cha chưa có trong chỉ mục (mới tạo), quét lại thư mục gốc.
+
+---
+
+## Phạm vi hợp đồng theo sprint
+
+| Sprint | Phần hợp đồng được hiện thực |
+|---|---|
+| 1 | 1A, map `events`, `canary_files`, `self_pids`, `frozen_pids`, `drop_counter`, `config`; hook 1D; `alert` rút gọn in ra stdout |
+| 2 | `protected_dirs`, `dir_index`, `baseline`, luật phát hiện, đóng băng con cháu |
+| 3 | Hợp đồng 2, 3, 4 (socket, forwarder, backend), `trusted_exes`, whitelist |
+| 4 | WebSocket và giao diện |
+| 5 | Không thêm trường mới; chỉ kiểm thử, demo, phát hành |
+
+**Alert rút gọn của Sprint 1** (một dòng NDJSON ra stdout): `schema_version`, `msg_type`, `msg_id`, `event_id`, `host_id`, `detected_at`, `process.{pid, ppid, pgid, uid, proc_start_ticks, comm, exe_path}`, `state`, `trigger_reason`, `risk_score`, `sample_paths`. Chưa có `exe_sha256`, `frozen_pids`, `metrics`.
 
 ---
 
